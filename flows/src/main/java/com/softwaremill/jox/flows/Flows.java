@@ -18,6 +18,7 @@ import java.util.concurrent.Flow.Subscriber;
 import java.util.concurrent.Flow.Subscription;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -393,6 +394,14 @@ public final class Flows {
     }
 
     /**
+     * Same as {@link #fromPublisher(Publisher, Consumer)}, but elements that are not emitted are
+     * dropped.
+     */
+    public static <T> Flow<T> fromPublisher(Publisher<T> p) {
+        return fromPublisher(p, t -> {});
+    }
+
+    /**
      * Creates a Flow from a Publisher, that is, which emits the elements received by subscribing to
      * the publisher. A new subscription is created every time this flow is run.
      *
@@ -400,9 +409,21 @@ public final class Flows {
      * by the {@link Flow#CHANNEL_BUFFER_SIZE} in scope or {@link Channel#DEFAULT_BUFFER_SIZE} is
      * used. That's also how many elements will be at most requested from the publisher at a time.
      *
+     * <p>Each element received from the publisher is either emitted, or passed to {@code
+     * onDiscard}, exactly once. Elements are discarded when they are buffered but the flow ends
+     * early: the publisher fails, downstream throws or stops (e.g. {@link Flow#take}), or the
+     * thread running the flow is interrupted. Elements sent by the publisher after the flow ended
+     * are discarded as well.
+     *
+     * <p>{@code onDiscard} may run concurrently on the publisher's threads and on the thread
+     * running the flow, so it must be thread-safe. If it throws on the thread running the flow, the
+     * remaining elements are still discarded, and the exception is added as suppressed to the
+     * exception that ended the flow. If it throws on a publisher's thread (for elements sent after
+     * the flow ended, or when a send is interrupted), the exception propagates from {@code onNext}.
+     *
      * <p>The publisher parameter should implement the JDK 9+ Flow.Publisher API
      */
-    public static <T> Flow<T> fromPublisher(Publisher<T> p) {
+    public static <T> Flow<T> fromPublisher(Publisher<T> p, Consumer<T> onDiscard) {
         return usingEmit(
                 emit -> {
                     // using an unsafe scope for efficiency
@@ -414,11 +435,12 @@ public final class Flows {
                                                 Channel.DEFAULT_BUFFER_SIZE);
                                 int demandThreshold = (int) Math.ceil(capacity / 2.0);
 
-                                // used to "extract" the subscription that is set in the
-                                // subscription running in a fork
-                                AtomicReference<Subscription> subscriptionRef =
+                                AtomicReference<SubscriptionState> state =
+                                        new AtomicReference<>(NOT_SUBSCRIBED);
+                                // set before the channel is closed, so that it's visible once
+                                // the consumer sees the channel as done
+                                AtomicReference<ChannelErrorException> publisherError =
                                         new AtomicReference<>();
-                                Subscription subscription = null;
 
                                 int toDemand = 0;
 
@@ -432,27 +454,53 @@ public final class Flows {
                                                             @Override
                                                             public void onSubscribe(
                                                                     Subscription s) {
-                                                                subscriptionRef.set(s);
-                                                                s.request(capacity);
+                                                                if (state.compareAndSet(
+                                                                        NOT_SUBSCRIBED,
+                                                                        new Subscribed(s))) {
+                                                                    s.request(capacity);
+                                                                } else {
+                                                                    // already cancelled, or a
+                                                                    // second subscription (RS
+                                                                    // rule 2.5)
+                                                                    s.cancel();
+                                                                }
                                                             }
 
                                                             @Override
                                                             public void onNext(T t) {
                                                                 try {
-                                                                    channel.send(t);
+                                                                    if (channel.sendOrClosed(t)
+                                                                            instanceof
+                                                                            ChannelClosed) {
+                                                                        onDiscard.accept(t);
+                                                                    }
                                                                 } catch (InterruptedException e) {
-                                                                    throw new RuntimeException(e);
+                                                                    var failure =
+                                                                            new RuntimeException(e);
+                                                                    try {
+                                                                        onDiscard.accept(t);
+                                                                    } catch (
+                                                                            Throwable
+                                                                                    discardError) {
+                                                                        addSuppressed(
+                                                                                failure,
+                                                                                discardError);
+                                                                    }
+                                                                    throw failure;
                                                                 }
                                                             }
 
                                                             @Override
                                                             public void onError(Throwable t) {
-                                                                channel.error(t);
+                                                                publisherError.set(
+                                                                        new ChannelErrorException(
+                                                                                t));
+                                                                channel.doneOrClosed();
                                                             }
 
                                                             @Override
                                                             public void onComplete() {
-                                                                channel.done();
+                                                                channel.doneOrClosed();
                                                             }
                                                         });
                                                 return null;
@@ -461,42 +509,118 @@ public final class Flows {
                                     while (true) {
                                         Object t = channel.receiveOrClosed();
                                         if (t instanceof ChannelDone) {
+                                            ChannelErrorException error = publisherError.get();
+                                            if (error != null) {
+                                                throw error;
+                                            }
                                             break;
                                         } else if (t instanceof ChannelError error) {
                                             throw error.toException();
                                         } else {
                                             //noinspection unchecked
-                                            emit.apply((T) t);
-
-                                            // if we have an element, onSubscribe must have already
-                                            // happened; we can read the subscription and cache it
-                                            // for later
-                                            if (subscription == null) {
-                                                subscription = subscriptionRef.get();
+                                            T element = (T) t;
+                                            // fail fast: buffered elements are not emitted once
+                                            // the publisher failed
+                                            ChannelErrorException error = publisherError.get();
+                                            if (error != null) {
+                                                try {
+                                                    onDiscard.accept(element);
+                                                } catch (Throwable discardError) {
+                                                    addSuppressed(error, discardError);
+                                                }
+                                                throw error;
                                             }
+
+                                            emit.apply(element);
 
                                             // now that we've received an element from the channel,
                                             // we can request more
                                             toDemand += 1;
                                             // we request in batches, to avoid too many requests
                                             if (toDemand >= demandThreshold) {
-                                                subscription.request(toDemand);
+                                                // if we have an element, onSubscribe must have
+                                                // already happened
+                                                ((Subscribed) state.get())
+                                                        .subscription()
+                                                        .request(toDemand);
                                                 toDemand = 0;
                                             }
                                         }
                                     }
+                                    return null;
+                                } catch (Throwable e) {
                                     // exceptions might be propagated from the channel, but they
                                     // might also originate from an interruption
-                                    return null;
-                                } catch (Exception e) {
-                                    Subscription s = subscriptionRef.get();
-                                    if (s != null) {
+                                    if (state.getAndSet(new Cancelled())
+                                            instanceof Subscribed(Subscription s)) {
                                         s.cancel();
+                                    }
+                                    // closing first, so that elements sent concurrently are
+                                    // discarded in onNext, instead of staying in the channel
+                                    channel.doneOrClosed();
+                                    Throwable discardError = drain(channel, onDiscard);
+                                    if (discardError != null) {
+                                        addSuppressed(e, discardError);
                                     }
                                     throw e;
                                 }
                             });
                 });
+    }
+
+    private sealed interface SubscriptionState permits NotSubscribed, Subscribed, Cancelled {}
+
+    private record NotSubscribed() implements SubscriptionState {}
+
+    private static final SubscriptionState NOT_SUBSCRIBED = new NotSubscribed();
+
+    private record Subscribed(Subscription subscription) implements SubscriptionState {}
+
+    private record Cancelled() implements SubscriptionState {}
+
+    /**
+     * Passes all elements remaining in a closed channel to {@code onDiscard}. Neither interruptions
+     * nor {@code onDiscard} exceptions stop the drain; the interrupt flag is restored afterwards.
+     *
+     * @return the first exception thrown by {@code onDiscard}, with later ones suppressed, or
+     *     {@code null}
+     */
+    private static <T> Throwable drain(Channel<T> channel, Consumer<T> onDiscard) {
+        Throwable discardError = null;
+        boolean interrupted = false;
+        while (true) {
+            Object t;
+            try {
+                t = channel.receiveOrClosed();
+            } catch (InterruptedException e) {
+                interrupted = true;
+                continue;
+            }
+            if (t instanceof ChannelClosed) {
+                break;
+            }
+            try {
+                //noinspection unchecked
+                onDiscard.accept((T) t);
+            } catch (Throwable e) {
+                if (discardError == null) {
+                    discardError = e;
+                } else {
+                    addSuppressed(discardError, e);
+                }
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        return discardError;
+    }
+
+    /** Like {@link Throwable#addSuppressed}, but ignores self-suppression. */
+    private static void addSuppressed(Throwable target, Throwable suppressed) {
+        if (target != suppressed) {
+            target.addSuppressed(suppressed);
+        }
     }
 
     /**

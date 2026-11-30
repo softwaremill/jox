@@ -6,7 +6,6 @@ import static com.softwaremill.jox.otel.tracing.Tracing.currentSpanUnsafe;
 import static com.softwaremill.jox.otel.tracing.Tracing.span;
 import static com.softwaremill.jox.otel.tracing.Tracing.spanUnsafe;
 import static com.softwaremill.jox.structured.Scopes.supervised;
-
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.nio.channels.AsynchronousCloseException;
@@ -25,6 +24,11 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 
+import com.softwaremill.jox.flows.Flow;
+import com.softwaremill.jox.flows.Flows;
+import com.softwaremill.jox.otel.context.PropagatingForkDecorator;
+import com.softwaremill.jox.structured.Scope;
+
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.trace.SpanKind;
@@ -36,11 +40,6 @@ import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
-
-import com.softwaremill.jox.flows.Flow;
-import com.softwaremill.jox.flows.Flows;
-import com.softwaremill.jox.otel.context.PropagatingForkDecorator;
-import com.softwaremill.jox.structured.Scope;
 
 public class OtelTracingTest {
     private static final InMemorySpanExporter exporter = InMemorySpanExporter.create();

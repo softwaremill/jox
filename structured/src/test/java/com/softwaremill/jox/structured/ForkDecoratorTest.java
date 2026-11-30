@@ -1,7 +1,6 @@
 package com.softwaremill.jox.structured;
 
 import static com.softwaremill.jox.structured.Scopes.supervised;
-
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 

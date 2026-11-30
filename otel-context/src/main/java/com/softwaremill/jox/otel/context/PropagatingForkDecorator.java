@@ -2,16 +2,15 @@ package com.softwaremill.jox.otel.context;
 
 import java.util.concurrent.Callable;
 
+import com.softwaremill.jox.structured.Decorator;
+
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
-
-import com.softwaremill.jox.structured.Decorator;
 
 /**
  * A {@link Decorator} which propagates the OpenTelemetry {@link Context} to wrapped callable.
  *
- * <p>Intended to be assigned to {@code
- * com.softwaremill.jox.structured.Scope#FORK_DECORATOR}:
+ * <p>Intended to be assigned to {@code com.softwaremill.jox.structured.Scope#FORK_DECORATOR}:
  *
  * <pre>{@code
  * ScopedValue.where(Scope.FORK_DECORATOR, PropagatingForkDecorator.INSTANCE)

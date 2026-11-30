@@ -281,10 +281,15 @@ use `org.reactivestreams.FlowAdapters`.
 
 ### Publisher -> Flow
 
-A `java.util.concurrent.Flow.Publisher` can be converted to a `Flow` using `Flow.fromPublisher`.
+A `java.util.concurrent.Flow.Publisher` can be converted to a `Flow` using `Flows.fromPublisher`.
 
 Internally, elements published to the subscription are buffered, using a buffer of capacity given by the
 `Channel.BUFFER_SIZE` in scope. That's also how many elements will be at most requested from the publisher at a time.
+
+If the flow ends early (the publisher fails, downstream throws or stops, or the flow is interrupted), buffered elements
+are not emitted. To release resources held by such elements, pass an `onDiscard` callback:
+`Flows.fromPublisher(publisher, element -> element.release())`. Each received element is either emitted, or passed to
+`onDiscard`, exactly once. The callback may be called concurrently from different threads, so it must be thread-safe.
 
 To convert a `org.reactivestreams.Publisher` instance, you'll need the same dependency as above and use
 `org.reactivestreams.FlowAdapters`.
