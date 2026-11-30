@@ -1,14 +1,16 @@
 package com.softwaremill.jox.flows;
 
 import static com.softwaremill.jox.structured.Scopes.supervised;
-import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow.Publisher;
 import java.util.concurrent.Flow.Subscriber;
@@ -17,7 +19,10 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.RepeatedTest;
+import org.junit.jupiter.api.RepetitionInfo;
 import org.junit.jupiter.api.Timeout;
+
+import com.softwaremill.jox.Channel;
 
 /** Checks that elements are emitted or discarded exactly once, when the publisher races cleanup. */
 @Timeout(30)
@@ -29,44 +34,64 @@ class FlowFromPublisherDiscardStressTest {
     private final List<Integer> emitted = new CopyOnWriteArrayList<>();
     private final List<Integer> discarded = new CopyOnWriteArrayList<>();
 
-    @RepeatedTest(100)
-    void shouldDiscardExactlyOnceWithTake() throws Exception {
+    @RepeatedTest(200)
+    void shouldDiscardExactlyOnceWithTake(RepetitionInfo repetition) throws Exception {
+        // given
+        int k = random(repetition, 1, ELEMENTS);
+
         // when
-        flow().take(50).runDrain();
+        flow().take(k).runForeach(emitted::add);
 
         // then
-        assertExactlyOnce();
+        assertExactlyOnce(repetition, "take " + k);
     }
 
-    @RepeatedTest(100)
-    void shouldDiscardExactlyOnceWhenDownstreamFails() throws Exception {
+    @RepeatedTest(200)
+    void shouldDiscardExactlyOnceWhenDownstreamFails(RepetitionInfo repetition) throws Exception {
+        // given
+        int failAt = random(repetition, 1, ELEMENTS);
+
         // when
         assertThrows(
                 RuntimeException.class,
                 () ->
                         flow().runForeach(
                                         e -> {
-                                            if (e == 50) {
+                                            // the failing element was emitted as well
+                                            emitted.add(e);
+                                            if (e == failAt) {
                                                 throw new RuntimeException("boom");
                                             }
                                         }));
 
         // then
-        assertExactlyOnce();
+        assertExactlyOnce(repetition, "fail at " + failAt);
     }
 
-    @RepeatedTest(100)
-    void shouldDiscardExactlyOnceWhenInterrupted() throws Exception {
+    @RepeatedTest(200)
+    void shouldDiscardExactlyOnceWhenInterrupted(RepetitionInfo repetition) throws Exception {
+        // given
+        // leaves enough elements so that the publisher can't complete before the cancel
+        int blockAt = random(repetition, 1, ELEMENTS - 2 * Channel.DEFAULT_BUFFER_SIZE);
+        var blocked = new CountDownLatch(1);
+
         // when
         supervised(
                 scope -> {
                     var flowFork =
                             scope.forkCancellable(
                                     () -> {
-                                        flow().runDrain();
+                                        flow().runForeach(
+                                                        e -> {
+                                                            emitted.add(e);
+                                                            if (e == blockAt) {
+                                                                blocked.countDown();
+                                                                new CountDownLatch(1).await();
+                                                            }
+                                                        });
                                         return null;
                                     });
-                    await().until(() -> emitted.size() >= 50);
+                    blocked.await();
                     try {
                         flowFork.cancel();
                     } catch (ExecutionException _) {
@@ -76,20 +101,37 @@ class FlowFromPublisherDiscardStressTest {
                 });
 
         // then
-        assertExactlyOnce();
+        assertTrue(publisher.cancelled());
+        assertExactlyOnce(repetition, "cancel at " + blockAt);
     }
 
     private Flow<Integer> flow() {
-        return Flows.fromPublisher(publisher, discarded::add).tap(emitted::add);
+        return Flows.fromPublisher(publisher, discarded::add);
     }
 
-    private void assertExactlyOnce() throws Exception {
+    /** Seeded with the repetition number, so that failures can be reproduced. */
+    private static int random(RepetitionInfo repetition, int from, int to) {
+        return new Random(repetition.getCurrentRepetition()).nextInt(from, to + 1);
+    }
+
+    private void assertExactlyOnce(RepetitionInfo repetition, String scenario) throws Exception {
         var sent = new ArrayList<>(publisher.join());
         var all = new ArrayList<>(emitted);
         all.addAll(discarded);
         sent.sort(Integer::compareTo);
         all.sort(Integer::compareTo);
-        assertEquals(sent, all);
+        // sent elements are distinct, so this also rules out duplicates and overlaps
+        assertEquals(
+                sent,
+                all,
+                "repetition "
+                        + repetition.getCurrentRepetition()
+                        + ", "
+                        + scenario
+                        + ", emitted: "
+                        + emitted
+                        + ", discarded: "
+                        + discarded);
     }
 
     /**
@@ -99,14 +141,13 @@ class FlowFromPublisherDiscardStressTest {
     private static class ThreadedPublisher implements Publisher<Integer> {
         private final List<Integer> sent = new CopyOnWriteArrayList<>();
         private final CompletableFuture<Void> done = new CompletableFuture<>();
+        private volatile boolean cancelled = false;
 
         @Override
         public void subscribe(Subscriber<? super Integer> subscriber) {
             var demand = new Semaphore(0);
             var subscription =
                     new Subscription() {
-                        volatile boolean cancelled = false;
-
                         @Override
                         public void request(long n) {
                             demand.release((int) n);
@@ -123,13 +164,13 @@ class FlowFromPublisherDiscardStressTest {
                                 try {
                                     subscriber.onSubscribe(subscription);
                                     int next = 1;
-                                    while (next <= ELEMENTS && !subscription.cancelled) {
+                                    while (next <= ELEMENTS && !cancelled) {
                                         if (demand.tryAcquire(1, TimeUnit.MILLISECONDS)) {
                                             sent.add(next);
                                             subscriber.onNext(next++);
                                         }
                                     }
-                                    if (subscription.cancelled) {
+                                    if (cancelled) {
                                         for (int i = 0; i < 3; i++) {
                                             sent.add(next);
                                             subscriber.onNext(next++);
@@ -142,6 +183,10 @@ class FlowFromPublisherDiscardStressTest {
                                     done.completeExceptionally(t);
                                 }
                             });
+        }
+
+        boolean cancelled() {
+            return cancelled;
         }
 
         /** Waits until the publisher finishes; returns all elements passed to {@code onNext}. */
