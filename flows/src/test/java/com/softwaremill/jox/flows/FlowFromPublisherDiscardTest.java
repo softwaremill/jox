@@ -5,6 +5,7 @@ import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -171,6 +172,80 @@ class FlowFromPublisherDiscardTest {
     }
 
     @Test
+    void shouldKeepConsumerErrorWhenCancelThrows() throws Exception {
+        // given
+        var boom = new RuntimeException("boom");
+        var cancelFailed = new RuntimeException("cancel failed");
+        var subscription =
+                new RecordingSubscription() {
+                    @Override
+                    public void cancel() {
+                        super.cancel();
+                        throw cancelFailed;
+                    }
+                };
+        var result =
+                runForeachAsync(
+                        discarding(),
+                        e -> {
+                            blockOnFirst(e);
+                            throw boom;
+                        });
+        var subscriber = publisher.awaitSubscriber();
+        subscriber.onSubscribe(subscription);
+
+        // when
+        subscriber.onNext(1);
+        consumerEntered.await();
+        subscriber.onNext(2);
+        subscriber.onNext(3);
+        releaseConsumer.countDown();
+
+        // then
+        assertSame(boom, findInChain(failure(result), boom));
+        assertSame(cancelFailed, boom.getSuppressed()[0]);
+        assertTrue(subscription.cancelled);
+        assertEquals(List.of(2, 3), discarded);
+        assertExactlyOnce(3);
+    }
+
+    @Test
+    void shouldDeferInterruptsWhileDraining() throws Exception {
+        // given
+        Channel<Integer> channel = Channel.newBufferedChannel(3);
+        channel.send(1);
+        channel.send(2);
+        channel.send(3);
+        channel.done();
+        var interruptedInCallback = new CopyOnWriteArrayList<Boolean>();
+        Thread.currentThread().interrupt();
+
+        // when
+        Throwable discardError;
+        boolean interruptedAfter;
+        try {
+            discardError =
+                    Flows.drain(
+                            channel,
+                            e -> {
+                                interruptedInCallback.add(Thread.currentThread().isInterrupted());
+                                discarded.add(e);
+                                if (e == 2) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            });
+        } finally {
+            interruptedAfter = Thread.interrupted();
+        }
+
+        // then
+        assertNull(discardError);
+        assertEquals(List.of(false, false, false), interruptedInCallback);
+        assertTrue(interruptedAfter);
+        assertEquals(List.of(1, 2, 3), discarded);
+    }
+
+    @Test
     void shouldDiscardAllBufferedElementsWhenOnDiscardThrows() throws Exception {
         // given
         var boom = new RuntimeException("boom");
@@ -320,6 +395,82 @@ class FlowFromPublisherDiscardTest {
         // then
         assertTrue(subscription.cancelled);
         assertEquals(List.of(1), emitted);
+        assertEquals(List.of(2), discarded);
+        assertExactlyOnce(2);
+    }
+
+    @Test
+    void shouldSuppressOnDiscardErrorWhenSendIsInterrupted() throws Exception {
+        // given
+        var result =
+                runAsync(
+                        () ->
+                                ScopedValue.where(Flow.CHANNEL_BUFFER_SIZE, 1)
+                                        .call(
+                                                () -> {
+                                                    Flows.fromPublisher(
+                                                                    publisher,
+                                                                    this::discardAndThrow)
+                                                            .runForeach(this::blockOnFirst);
+                                                    return null;
+                                                }));
+        var subscriber = publisher.awaitSubscriber();
+        subscriber.onSubscribe(new RecordingSubscription());
+        subscriber.onNext(1);
+        consumerEntered.await();
+        subscriber.onNext(2);
+
+        // when
+        var sendFailure = new AtomicReference<Throwable>();
+        var sender =
+                new Thread(
+                        () -> {
+                            try {
+                                subscriber.onNext(3);
+                            } catch (Throwable t) {
+                                sendFailure.set(t);
+                            }
+                        });
+        sender.start();
+        await().until(() -> sender.getState() == Thread.State.WAITING);
+        sender.interrupt();
+        sender.join();
+
+        // then
+        assertInstanceOf(InterruptedException.class, sendFailure.get().getCause());
+        assertEquals("discard 3", sendFailure.get().getSuppressed()[0].getMessage());
+        assertEquals(List.of(3), discarded);
+
+        releaseConsumer.countDown();
+        subscriber.onComplete();
+        result.get();
+        assertExactlyOnce(3);
+    }
+
+    @Test
+    void shouldPropagateOnDiscardErrorForElementDeliveredAfterCancellation() throws Exception {
+        // given
+        var result =
+                runAsync(
+                        () ->
+                                Flows.fromPublisher(publisher, this::discardAndThrow)
+                                        .take(1)
+                                        .runToList());
+        var subscriber = publisher.awaitSubscriber();
+        subscriber.onSubscribe(new RecordingSubscription());
+        subscriber.onNext(1);
+        emitted.addAll(result.get());
+
+        // when
+        Throwable sendFailure = null;
+        try {
+            subscriber.onNext(2);
+        } catch (Throwable t) {
+            sendFailure = t;
+        }
+
+        // then
+        assertEquals("discard 2", sendFailure.getMessage());
         assertEquals(List.of(2), discarded);
         assertExactlyOnce(2);
     }

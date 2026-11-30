@@ -445,8 +445,8 @@ public final class Flows {
                                 int toDemand = 0;
 
                                 try {
-                                    // unsafe, but we are sure that this won't throw any exceptions
-                                    // (unless there's a bug in the publisher)
+                                    // unsafe: exceptions thrown here (by the publisher, or by
+                                    // onDiscard called from onNext) don't end the scope
                                     scope.forkUnsupervised(
                                             () -> {
                                                 p.subscribe(
@@ -553,7 +553,11 @@ public final class Flows {
                                     // might also originate from an interruption
                                     if (state.getAndSet(new Cancelled())
                                             instanceof Subscribed(Subscription s)) {
-                                        s.cancel();
+                                        try {
+                                            s.cancel();
+                                        } catch (Throwable cancelError) {
+                                            addSuppressed(e, cancelError);
+                                        }
                                     }
                                     // closing first, so that elements sent concurrently are
                                     // discarded in onNext, instead of staying in the channel
@@ -585,33 +589,38 @@ public final class Flows {
      * @return the first exception thrown by {@code onDiscard}, with later ones suppressed, or
      *     {@code null}
      */
-    private static <T> Throwable drain(Channel<T> channel, Consumer<T> onDiscard) {
+    static <T> Throwable drain(Channel<T> channel, Consumer<T> onDiscard) {
         Throwable discardError = null;
-        boolean interrupted = false;
-        while (true) {
-            Object t;
-            try {
-                t = channel.receiveOrClosed();
-            } catch (InterruptedException e) {
-                interrupted = true;
-                continue;
-            }
-            if (t instanceof ChannelClosed) {
-                break;
-            }
-            try {
-                //noinspection unchecked
-                onDiscard.accept((T) t);
-            } catch (Throwable e) {
-                if (discardError == null) {
-                    discardError = e;
-                } else {
-                    addSuppressed(discardError, e);
+        // a pending interrupt is deferred, so that onDiscard doesn't observe it
+        boolean interrupted = Thread.interrupted();
+        try {
+            while (true) {
+                Object t;
+                try {
+                    t = channel.receiveOrClosed();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                    continue;
                 }
+                if (t instanceof ChannelClosed) {
+                    break;
+                }
+                try {
+                    //noinspection unchecked
+                    onDiscard.accept((T) t);
+                } catch (Throwable e) {
+                    if (discardError == null) {
+                        discardError = e;
+                    } else {
+                        addSuppressed(discardError, e);
+                    }
+                }
+                interrupted |= Thread.interrupted();
             }
-        }
-        if (interrupted) {
-            Thread.currentThread().interrupt();
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
         return discardError;
     }

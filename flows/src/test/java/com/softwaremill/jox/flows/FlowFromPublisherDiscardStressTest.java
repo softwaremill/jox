@@ -43,6 +43,10 @@ class FlowFromPublisherDiscardStressTest {
         flow().take(k).runForeach(emitted::add);
 
         // then
+        assertEquals(k, emitted.size());
+        if (k < ELEMENTS) {
+            assertTrue(publisher.cancelled());
+        }
         assertExactlyOnce(repetition, "take " + k);
     }
 
