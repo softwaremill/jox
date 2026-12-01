@@ -11,6 +11,11 @@
     {
       "matchPackageNames": ["sphinx"],
       "enabled": false
+    },
+    {
+      "description": "Fray's library and Maven plugin must use the same version",
+      "matchPackageNames": ["/^org\\.pastalab\\.fray[.:]/"],
+      "groupName": "fray"
     }
   ]
 }
