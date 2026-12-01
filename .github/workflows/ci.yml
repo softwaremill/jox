@@ -43,6 +43,8 @@ jobs:
 
   fray-tests:
     runs-on: ubuntu-26.04
+    # Usually takes under 10 minutes; Fray can hang instead of failing (e.g. mismatched Fray versions)
+    timeout-minutes: 30
     strategy:
       # Jobs that pass still save the Maven cache, which a re-run of a failed job can then use
       fail-fast: false
