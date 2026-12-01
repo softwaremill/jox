@@ -7,13 +7,13 @@ import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 
+import com.softwaremill.jox.structured.ThrowingRunnable;
+
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanBuilder;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Context;
-
-import com.softwaremill.jox.structured.ThrowingRunnable;
 
 /** Helpers for creating OpenTelemetry spans around code which uses Jox's concurrency operators. */
 public final class Tracing {
@@ -113,16 +113,14 @@ public final class Tracing {
     }
 
     /** As {@link #span(Tracer, String, Callable)}, for code which doesn't return a value. */
-    public static void span(Tracer tracer, String spanName, ThrowingRunnable t)
-            throws Exception {
+    public static void span(Tracer tracer, String spanName, ThrowingRunnable t) throws Exception {
         span(tracer, spanName, spanOptions(), t);
     }
 
     /**
      * @see #span(Tracer, String, ThrowingRunnable)
      */
-    public static void span(
-            Tracer tracer, String spanName, SpanOptions options, ThrowingRunnable t)
+    public static void span(Tracer tracer, String spanName, SpanOptions options, ThrowingRunnable t)
             throws Exception {
         span(
                 tracer,
