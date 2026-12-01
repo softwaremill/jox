@@ -44,6 +44,8 @@ jobs:
   fray-tests:
     runs-on: ubuntu-26.04
     strategy:
+      # Jobs that pass still save the Maven cache, which a re-run of a failed job can then use
+      fail-fast: false
       matrix:
         channel_size: [ 0, 1, 10 ]
         segment_size: [ 4, 32 ]
