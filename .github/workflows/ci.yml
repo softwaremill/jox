@@ -18,15 +18,19 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '25'
-      # Unlike setup-java's cache, falls back to an older cache when pom.xml changes (e.g. dependency update PRs)
+      # Unlike setup-java's cache, falls back to an older cache when pom.xml changes (e.g. dependency update PRs).
+      # The year in the key starts a fresh cache yearly, dropping unused dependency versions.
+      - name: Get year
+        id: year
+        run: echo "year=$(date -u +%Y)" >> "$GITHUB_OUTPUT"
       - name: Cache Maven repository
         uses: actions/cache@v6
         with:
           path: |
             ~/.m2/repository
             !~/.m2/repository/com/softwaremill/jox
-          key: maven-ci-${{ hashFiles('**/pom.xml') }}
-          restore-keys: maven-ci-
+          key: maven-ci-${{ steps.year.outputs.year }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-ci-${{ steps.year.outputs.year }}-
       - name: Test
         run: mvn --batch-mode --update-snapshots verify
       - name: Prepare release notes
@@ -51,14 +55,17 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '25'
+      - name: Get year
+        id: year
+        run: echo "year=$(date -u +%Y)" >> "$GITHUB_OUTPUT"
       - name: Cache Maven repository
         uses: actions/cache@v6
         with:
           path: |
             ~/.m2/repository
             !~/.m2/repository/com/softwaremill/jox
-          key: maven-fray-${{ hashFiles('**/pom.xml') }}
-          restore-keys: maven-fray-
+          key: maven-fray-${{ steps.year.outputs.year }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-fray-${{ steps.year.outputs.year }}-
       - name: Install current Jox # so that latest channels code is available
         run: mvn install -DskipTests=true
       - name: Run Fray tests (CHANNEL_SIZE=${{ matrix.channel_size }}, JOX_SEGMENT_SIZE=${{ matrix.segment_size }})
